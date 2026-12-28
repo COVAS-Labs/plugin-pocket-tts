@@ -33,13 +33,31 @@ from lib.PluginSettingDefinitions import (
 from lib.PluginBase import PluginBase, PluginManifest
 from lib.Logger import log
 
-DEFAULT_LANGUAGE_BUNDLE = "english_2026-04"
+DEFAULT_LANGUAGE_BUNDLE = "english_2026-10_wer_rl"
+PREFERRED_DEFAULT_BUNDLES = (
+    "english_2026-10_wer_rl",
+    "english_2026-10",
+    "english_2026-04",
+)
 MODEL_FORMAT_FILES = {
+    "mixed": ("flow_lm_main_int8.onnx", "flow_lm_flow.onnx", "mimi_decoder.onnx"),
     "int8": ("flow_lm_main_int8.onnx", "flow_lm_flow_int8.onnx", "mimi_decoder_int8.onnx"),
     "fp32": ("flow_lm_main.onnx", "flow_lm_flow.onnx", "mimi_decoder.onnx"),
 }
+MODEL_FORMAT_LABELS = {
+    "mixed": "Mixed (INT8 + FP32 Audio)",
+    "int8": "INT8",
+    "fp32": "FP32",
+}
 LANGUAGE_LABELS = {
-    "english_2026-04": "English",
+    "english_2026-10_wer_rl": "English (2026-10 WER-RL)",
+    "english_2026-10": "English (2026-10)",
+    "english_18m_refl_2026-10": "English (18M Fast)",
+    "english_7m_refl_2026-10": "English (7M Fast)",
+    "english_2m_refl_2026-10": "English (2M Experimental)",
+    "english_2026-04": "English (2026-04 Legacy)",
+    "dutch": "Dutch",
+    "french": "French",
     "french_24l": "French (24-layer)",
     "german": "German",
     "german_24l": "German (24-layer)",
@@ -93,9 +111,20 @@ def _discover_model_bundles(model_dir: str) -> list[str]:
     bundles = []
     for bundle_name in bundle_names:
         bundle_dir = os.path.join(model_dir, bundle_name)
-        required_files = ("bundle.json", "tokenizer.model", "mimi_encoder.onnx", "text_conditioner.onnx")
-        if not os.path.isdir(bundle_dir) or not all(
-            os.path.isfile(os.path.join(bundle_dir, filename)) for filename in required_files
+        required_files = ("bundle.json", "tokenizer.model")
+        has_encoder = any(
+            os.path.isfile(os.path.join(bundle_dir, filename))
+            for filename in ("mimi_encoder.onnx", "mimi_encoder_int8.onnx")
+        )
+        has_text_conditioner = any(
+            os.path.isfile(os.path.join(bundle_dir, filename))
+            for filename in ("text_conditioner.onnx", "text_conditioner_int8.onnx")
+        )
+        if (
+            not os.path.isdir(bundle_dir)
+            or not all(os.path.isfile(os.path.join(bundle_dir, filename)) for filename in required_files)
+            or not has_encoder
+            or not has_text_conditioner
         ):
             continue
         if _discover_model_formats(model_dir, bundle_name):
@@ -104,8 +133,9 @@ def _discover_model_bundles(model_dir: str) -> list[str]:
 
 
 def _default_model_bundle(model_bundles: list[str]) -> str:
-    if DEFAULT_LANGUAGE_BUNDLE in model_bundles:
-        return DEFAULT_LANGUAGE_BUNDLE
+    for preferred_bundle in PREFERRED_DEFAULT_BUNDLES:
+        if preferred_bundle in model_bundles:
+            return preferred_bundle
     return model_bundles[0] if model_bundles else DEFAULT_LANGUAGE_BUNDLE
 
 
@@ -122,7 +152,7 @@ class PocketTTSModel(TTSModel):
     """PocketTTS text-to-speech model implementation."""
 
     DEFAULT_LANGUAGE_BUNDLE = DEFAULT_LANGUAGE_BUNDLE
-    DEFAULT_TEMPERATURE = 0.7
+    DEFAULT_TEMPERATURE: Optional[float] = None
     DEFAULT_INTER_PASS_GAP_MS = 150
     DEFAULT_MAX_TOKENS = 50
     TARGET_SAMPLE_RATE = 24000
@@ -135,7 +165,7 @@ class PocketTTSModel(TTSModel):
         reference_audio_path: str,
         num_steps: int = 2,
         language_bundle: str = DEFAULT_LANGUAGE_BUNDLE,
-        model_format: str = "int8",
+        model_format: str = "mixed",
         inter_pass_gap_ms: int = DEFAULT_INTER_PASS_GAP_MS,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         onnx_threads: int = DEFAULT_ONNX_THREADS,
@@ -346,7 +376,10 @@ class PocketTTSModel(TTSModel):
 
     def _group_text_for_inference(self, text: str) -> list[str]:
         tts = self._load_model()
-        prepared_text, _ = tts._prepare_text_prompt(text)
+        try:
+            prepared_text, _ = tts._prepare_text_prompt(text)
+        except ValueError:
+            return []
         prepared_text = prepared_text.strip()
         if not prepared_text:
             return []
@@ -489,7 +522,12 @@ class PocketTTSPlugin(PluginBase):
                     placeholder=None,
                     default_value=model_formats[0],
                     select_options=[
-                        SelectOption(key=model_format, label=model_format.upper(), value=model_format, disabled=False)
+                        SelectOption(
+                            key=model_format,
+                            label=MODEL_FORMAT_LABELS.get(model_format, model_format.upper()),
+                            value=model_format,
+                            disabled=False,
+                        )
                         for model_format in model_formats
                     ],
                     multi_select=False,
@@ -626,9 +664,9 @@ class PocketTTSPlugin(PluginBase):
             if language_bundle not in model_bundles:
                 language_bundle = _default_model_bundle(model_bundles)
             model_formats = _discover_model_formats(self.model_dir, language_bundle)
-            model_format = str(settings.get("model_format", model_formats[0] if model_formats else "int8"))
+            model_format = str(settings.get("model_format", model_formats[0] if model_formats else "mixed"))
             if model_format not in model_formats:
-                model_format = model_formats[0] if model_formats else "int8"
+                model_format = model_formats[0] if model_formats else "mixed"
             inter_pass_gap_ms = int(
                 settings.get("inter_pass_gap_ms", PocketTTSModel.DEFAULT_INTER_PASS_GAP_MS)
             )
@@ -654,7 +692,7 @@ class PocketTTSPlugin(PluginBase):
 if __name__ == "__main__":
     plugin_manifest = PluginManifest(
         name="Pocket TTS Plugin",
-        version="0.0.16",
+        version="0.0.17",
         author="COVAS:NEXT",
         description="Pocket TTS Plugin for COVAS:NEXT",
     )

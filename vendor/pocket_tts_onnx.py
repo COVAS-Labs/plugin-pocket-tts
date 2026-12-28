@@ -1,4 +1,10 @@
-"""PocketTTS ONNX runtime with plugin-controlled chunking."""
+"""PocketTTS ONNX runtime with plugin-controlled chunking.
+
+Derived from KevinAHM/pocket-tts-onnx (Apache-2.0) and modified for COVAS:NEXT
+to support schema v1 (KevinAHM), schema v2 (VolgaGerm/PocketTTS.cpp / stephvax),
+and schema v3 (btxev3) ONNX bundles, including mixed-precision graphs, fp16 KV
+caches, upstream text normalization, and drifting/pointwise flow heads.
+"""
 
 from __future__ import annotations
 
@@ -29,9 +35,18 @@ except ImportError:
     HAS_SAMPLERATE = False
 
 
+_ORT_TYPE_TO_DTYPE = {
+    "tensor(float)": "float32",
+    "tensor(float16)": "float16",
+    "tensor(int64)": "int64",
+    "tensor(bool)": "bool",
+}
+
+
 class PocketTTSOnnx:
-    DEFAULT_LANGUAGE = "english_2026-04"
-    VALID_PRECISIONS = ("int8", "fp32")
+    DEFAULT_LANGUAGE = "english_2026-10_wer_rl"
+    FALLBACK_TEMPERATURE = 0.7
+    VALID_PRECISIONS = ("mixed", "int8", "fp32")
     TOKENS_PER_SECOND_ESTIMATE = 3.0
     GEN_SECONDS_PADDING = 2.0
 
@@ -40,9 +55,9 @@ class PocketTTSOnnx:
         models_dir: str,
         language: str = DEFAULT_LANGUAGE,
         tokenizer_path: Optional[str] = None,
-        precision: str = "int8",
+        precision: str = "mixed",
         device: str = "auto",
-        temperature: float = 0.7,
+        temperature: Optional[float] = None,
         lsd_steps: int = 2,
         num_threads: int = min(4, max(1, (os.cpu_count() or 1) // 2)),
     ):
@@ -57,7 +72,12 @@ class PocketTTSOnnx:
         self.metadata = self._load_metadata(self.bundle_dir)
 
         self.precision = precision
-        self.temperature = float(temperature)
+        if temperature is not None:
+            self.temperature = float(temperature)
+        elif self.metadata.get("default_temperature") is not None:
+            self.temperature = float(self.metadata["default_temperature"])
+        else:
+            self.temperature = self.FALLBACK_TEMPERATURE
         self.lsd_steps = int(lsd_steps)
         self.num_threads = max(1, int(num_threads))
         self.providers = self._get_providers(device)
@@ -68,10 +88,23 @@ class PocketTTSOnnx:
         self.frame_duration = self.samples_per_frame / self.sample_rate
         self.latent_dim = int(self.metadata["latent_dim"])
         self.conditioning_dim = int(self.metadata["conditioning_dim"])
+        self.flow_type = str(self.metadata.get("flow_type") or "lsd").lower()
+        self.eos_threshold = float(self.metadata.get("eos_threshold", -4.0))
+        self.min_frames_before_eos = max(0, int(self.metadata.get("min_frames_before_eos", 0)))
         self.pad_with_spaces_for_short_inputs = bool(
             self.metadata.get("pad_with_spaces_for_short_inputs", False)
         )
         self.remove_semicolons = bool(self.metadata.get("remove_semicolons", False))
+        self.capitalize_first_letter = bool(self.metadata.get("capitalize_first_letter", True))
+        self.append_terminal_punctuation = bool(
+            self.metadata.get("append_terminal_punctuation", True)
+        )
+        raw_replacements = self.metadata.get("replace_characters")
+        self.replace_characters: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_replacements.items()}
+            if isinstance(raw_replacements, dict)
+            else {}
+        )
         self.model_recommended_frames_after_eos = self.metadata.get(
             "model_recommended_frames_after_eos"
         )
@@ -86,10 +119,16 @@ class PocketTTSOnnx:
         if bos_file:
             self.bos_before_voice = np.load(self.bundle_dir / bos_file).astype(np.float32)
 
-        self.flow_state_manifest = self.metadata["flow_lm_state_manifest"]
-        self.mimi_state_manifest = self.metadata["mimi_state_manifest"]
-
         self._load_models()
+        self.flow_state_manifest = (
+            self.metadata.get("flow_lm_state_manifest")
+            or self._infer_state_manifest(self.flow_lm_main)
+        )
+        self.mimi_state_manifest = (
+            self.metadata.get("mimi_state_manifest")
+            or self._infer_state_manifest(self.mimi_decoder)
+        )
+
         self._precompute_flow_buffers()
         self._voice_cache: dict[str, np.ndarray] = {}
         self._voice_state_cache: dict[str, dict[str, np.ndarray]] = {}
@@ -98,7 +137,7 @@ class PocketTTSOnnx:
     @staticmethod
     def _normalize_language(language: str) -> str:
         if language == "english":
-            return "english_2026-04"
+            return PocketTTSOnnx.DEFAULT_LANGUAGE
         return language.replace("_2026_", "_2026-")
 
     @staticmethod
@@ -117,7 +156,7 @@ class PocketTTSOnnx:
         metadata_path = bundle_dir / "bundle.json"
         if not metadata_path.exists():
             raise FileNotFoundError(f"Missing bundle metadata: {metadata_path}")
-        return json.loads(metadata_path.read_text())
+        return json.loads(metadata_path.read_text(encoding="utf-8"))
 
     def _get_providers(self, device: str) -> list[str]:
         if device == "cpu":
@@ -135,25 +174,52 @@ class PocketTTSOnnx:
         opts.inter_op_num_threads = 1
         return opts
 
-    def _model_file(self, stem: str) -> str:
-        if self.precision == "int8":
-            quantized = self.bundle_dir / f"{stem}_int8.onnx"
-            if quantized.exists():
-                return quantized.name
+    def _shared_model_file(self, stem: str) -> str:
         fp32 = self.bundle_dir / f"{stem}.onnx"
         if fp32.exists():
             return fp32.name
+        quantized = self.bundle_dir / f"{stem}_int8.onnx"
+        if quantized.exists():
+            return quantized.name
         raise FileNotFoundError(f"Missing ONNX file for {stem} in {self.bundle_dir}")
+
+    def _model_file(self, stem: str) -> str:
+        if self.precision == "mixed":
+            prefer_int8 = stem == "flow_lm_main"
+        elif self.precision == "int8":
+            prefer_int8 = True
+        else:
+            prefer_int8 = False
+
+        if prefer_int8:
+            quantized = self.bundle_dir / f"{stem}_int8.onnx"
+            if quantized.exists():
+                return quantized.name
+            fp32 = self.bundle_dir / f"{stem}.onnx"
+            if fp32.exists():
+                return fp32.name
+        else:
+            fp32 = self.bundle_dir / f"{stem}.onnx"
+            if fp32.exists():
+                return fp32.name
+            if self.precision == "mixed":
+                quantized = self.bundle_dir / f"{stem}_int8.onnx"
+                if quantized.exists():
+                    return quantized.name
+
+        raise FileNotFoundError(
+            f"Missing ONNX file for {stem} (precision={self.precision}) in {self.bundle_dir}"
+        )
 
     def _load_models(self) -> None:
         opts = self._make_session_options()
         self.mimi_encoder = ort.InferenceSession(
-            str(self.bundle_dir / "mimi_encoder.onnx"),
+            str(self.bundle_dir / self._shared_model_file("mimi_encoder")),
             sess_options=opts,
             providers=self.providers,
         )
         self.text_conditioner = ort.InferenceSession(
-            str(self.bundle_dir / "text_conditioner.onnx"),
+            str(self.bundle_dir / self._shared_model_file("text_conditioner")),
             sess_options=opts,
             providers=self.providers,
         )
@@ -172,6 +238,66 @@ class PocketTTSOnnx:
             sess_options=opts,
             providers=self.providers,
         )
+
+        self._mimi_encoder_input_name = self.mimi_encoder.get_inputs()[0].name
+        self._text_conditioner_input_name = self.text_conditioner.get_inputs()[0].name
+        self._mimi_decoder_input_name = self.mimi_decoder.get_inputs()[0].name
+
+        flow_inputs = {inp.name: inp for inp in self.flow_lm_flow.get_inputs()}
+        self._flow_uses_time = "s" in flow_inputs and "t" in flow_inputs
+        c_input = flow_inputs.get("c")
+        self._flow_c_rank = len(c_input.shape) if c_input is not None else 2
+        flow_out_name = self.flow_lm_flow.get_outputs()[0].name
+        self._flow_outputs_latent = (not self._flow_uses_time) and (
+            flow_out_name == "latent" or self.flow_type == "drifting"
+        )
+
+    @staticmethod
+    def _infer_state_manifest(session: ort.InferenceSession) -> list[dict]:
+        """Derive state manifest from session inputs/outputs for schema v2 bundles."""
+        output_index_by_name = {
+            out.name: idx for idx, out in enumerate(session.get_outputs())
+        }
+        out_state_indices = [
+            idx
+            for idx, out in enumerate(session.get_outputs())
+            if out.name.startswith("out_state_")
+        ]
+
+        manifest = []
+        state_idx = 0
+        for inp in session.get_inputs():
+            if not inp.name.startswith("state_"):
+                continue
+            dtype = _ORT_TYPE_TO_DTYPE.get(inp.type)
+            if dtype is None:
+                raise ValueError(f"Unsupported ONNX state dtype '{inp.type}' for '{inp.name}'")
+            shape = [
+                int(dim) if isinstance(dim, int) and dim > 0 else 0
+                for dim in inp.shape
+            ]
+            expected_out_name = f"out_{inp.name}"
+            if expected_out_name in output_index_by_name:
+                output_index = output_index_by_name[expected_out_name]
+            elif state_idx < len(out_state_indices):
+                output_index = out_state_indices[state_idx]
+            else:
+                raise ValueError(f"No matching output state found for '{inp.name}'")
+
+            manifest.append(
+                {
+                    "index": state_idx,
+                    "input_name": inp.name,
+                    "output_name": expected_out_name,
+                    "output_index": output_index,
+                    "dtype": dtype,
+                    "shape": shape,
+                    "fill": "zeros",
+                }
+            )
+            state_idx += 1
+
+        return manifest
 
     def _precompute_flow_buffers(self) -> None:
         dt = 1.0 / self.lsd_steps
@@ -225,7 +351,10 @@ class PocketTTSOnnx:
         output_offset: int,
     ) -> None:
         for entry in manifest:
-            state[entry["input_name"]] = result[output_offset + entry["index"]]
+            output_index = entry.get("output_index")
+            if output_index is None:
+                output_index = output_offset + entry["index"]
+            state[entry["input_name"]] = result[output_index]
 
     def _load_audio(self, path: Union[str, Path]) -> np.ndarray:
         audio_path = Path(path)
@@ -253,7 +382,7 @@ class PocketTTSOnnx:
 
     def encode_voice(self, audio_path: Union[str, Path]) -> np.ndarray:
         audio = self._load_audio(audio_path)
-        embeddings = self.mimi_encoder.run(None, {"audio": audio})[0]
+        embeddings = self.mimi_encoder.run(None, {self._mimi_encoder_input_name: audio})[0]
         while embeddings.ndim > 3:
             embeddings = embeddings.squeeze(0)
         if embeddings.ndim < 3:
@@ -309,15 +438,21 @@ class PocketTTSOnnx:
         prepared = " ".join(text.strip().split())
         if not prepared:
             raise ValueError("Text cannot be empty")
+        if self.replace_characters:
+            for src, dst in self.replace_characters.items():
+                prepared = prepared.replace(src, dst)
         if self.remove_semicolons:
             prepared = prepared.replace(";", ",")
+        prepared = " ".join(prepared.strip().split())
+        if not prepared:
+            raise ValueError("Text cannot be empty")
 
         word_count = len(prepared.split())
         frames_after_eos_guess = 3 if word_count <= 4 else 1
 
-        if not prepared[0].isupper():
+        if self.capitalize_first_letter and not prepared[0].isupper():
             prepared = prepared[0].upper() + prepared[1:]
-        if prepared[-1].isalnum():
+        if self.append_terminal_punctuation and prepared[-1].isalnum():
             prepared = prepared + "."
         if self.pad_with_spaces_for_short_inputs and word_count < 5:
             prepared = " " * 8 + prepared
@@ -340,7 +475,10 @@ class PocketTTSOnnx:
         frames_after_eos: int,
     ) -> Generator[np.ndarray, None, None]:
         state = self._clone_state(initial_state)
-        text_embeddings = self.text_conditioner.run(None, {"token_ids": text_ids})[0]
+        text_embeddings = self.text_conditioner.run(
+            None,
+            {self._text_conditioner_input_name: text_ids},
+        )[0]
         if text_embeddings.ndim == 2:
             text_embeddings = text_embeddings[None]
 
@@ -367,7 +505,8 @@ class PocketTTSOnnx:
             eos_logit = result[1]
             self._update_state_from_outputs(state, result, self.flow_state_manifest, output_offset=2)
 
-            if eos_logit[0][0] > -4.0 and eos_step is None:
+            eos_value = float(np.asarray(eos_logit).reshape(-1)[0])
+            if step >= self.min_frames_before_eos and eos_value > self.eos_threshold and eos_step is None:
                 eos_step = step
             if eos_step is not None and step >= eos_step + frames_after_eos:
                 break
@@ -378,12 +517,27 @@ class PocketTTSOnnx:
             else:
                 sample = np.zeros((1, self.latent_dim), dtype=np.float32)
 
-            for start, end in self._st_buffers:
-                flow = self.flow_lm_flow.run(
+            if self._flow_c_rank == 1:
+                cond = np.asarray(conditioning, dtype=np.float32).reshape(-1)
+            else:
+                cond = np.asarray(conditioning, dtype=np.float32).reshape(1, -1)
+
+            if self._flow_uses_time:
+                for start, end in self._st_buffers:
+                    flow = self.flow_lm_flow.run(
+                        None,
+                        {"c": cond, "s": start, "t": end, "x": sample},
+                    )[0]
+                    sample = sample + flow * dt
+            else:
+                flow_out = self.flow_lm_flow.run(
                     None,
-                    {"c": conditioning, "s": start, "t": end, "x": sample},
+                    {"c": cond, "x": sample},
                 )[0]
-                sample = sample + flow * dt
+                if self._flow_outputs_latent:
+                    sample = flow_out
+                else:
+                    sample = sample + flow_out
 
             latent = sample.reshape(1, 1, self.latent_dim)
             yield latent
@@ -394,7 +548,10 @@ class PocketTTSOnnx:
         audio_chunks = []
         for index in range(0, latents.shape[1], chunk_size):
             chunk = latents[:, index : index + chunk_size, :]
-            result = self.mimi_decoder.run(None, {"latent": chunk, **state})
+            result = self.mimi_decoder.run(
+                None,
+                {self._mimi_decoder_input_name: chunk, **state},
+            )
             audio_chunks.append(result[0].reshape(-1))
             self._update_state_from_outputs(state, result, self.mimi_state_manifest, output_offset=1)
         if not audio_chunks:
@@ -419,7 +576,10 @@ class PocketTTSOnnx:
 
             if len(buffered) - decoded >= decode_chunk_size:
                 chunk = np.concatenate(buffered[decoded : decoded + decode_chunk_size], axis=1)
-                result = self.mimi_decoder.run(None, {"latent": chunk, **mimi_state})
+                result = self.mimi_decoder.run(
+                    None,
+                    {self._mimi_decoder_input_name: chunk, **mimi_state},
+                )
                 audio_chunks.append(result[0].reshape(-1))
                 self._update_state_from_outputs(
                     mimi_state,
@@ -431,7 +591,10 @@ class PocketTTSOnnx:
 
         if decoded < len(buffered):
             chunk = np.concatenate(buffered[decoded:], axis=1)
-            result = self.mimi_decoder.run(None, {"latent": chunk, **mimi_state})
+            result = self.mimi_decoder.run(
+                None,
+                {self._mimi_decoder_input_name: chunk, **mimi_state},
+            )
             audio_chunks.append(result[0].reshape(-1))
 
     def generate(
@@ -519,7 +682,10 @@ class PocketTTSOnnx:
                     generated_latents[decoded_frames : decoded_frames + chunk_size],
                     axis=1,
                 )
-                result = self.mimi_decoder.run(None, {"latent": latents_chunk, **mimi_state})
+                result = self.mimi_decoder.run(
+                    None,
+                    {self._mimi_decoder_input_name: latents_chunk, **mimi_state},
+                )
                 self._update_state_from_outputs(
                     mimi_state,
                     result,
@@ -533,7 +699,10 @@ class PocketTTSOnnx:
 
         if decoded_frames < len(generated_latents):
             latents_chunk = np.concatenate(generated_latents[decoded_frames:], axis=1)
-            result = self.mimi_decoder.run(None, {"latent": latents_chunk, **mimi_state})
+            result = self.mimi_decoder.run(
+                None,
+                {self._mimi_decoder_input_name: latents_chunk, **mimi_state},
+            )
             yield result[0].reshape(-1)
 
     def __repr__(self) -> str:
