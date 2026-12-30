@@ -61,6 +61,7 @@ def _install_host_shims() -> None:
         "SelectSetting",
         "TextSetting",
         "NumericalSetting",
+        "FileSetting",
     ):
         setattr(setting_definitions, name, type(name, (), {}))
     sys.modules[setting_definitions.__name__] = setting_definitions

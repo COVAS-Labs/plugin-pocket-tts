@@ -410,11 +410,15 @@ class PocketTTSOnnx:
         self._update_state_from_outputs(state, result, self.flow_state_manifest, output_offset=2)
         return state
 
-    def prepare_voice_state(self, voice: Union[str, Path, np.ndarray]) -> dict[str, np.ndarray]:
+    def prepare_voice_state(
+        self,
+        voice: Union[str, Path, np.ndarray],
+        cache_key: Optional[str] = None,
+    ) -> dict[str, np.ndarray]:
         if isinstance(voice, np.ndarray):
             return self._condition_with_voice_embeddings(voice)
 
-        voice_key = str(voice)
+        voice_key = cache_key or str(voice)
         with self._voice_cache_lock:
             cached_state = self._voice_state_cache.get(voice_key)
             if cached_state is not None:
@@ -422,7 +426,7 @@ class PocketTTSOnnx:
             cached_embeddings = self._voice_cache.get(voice_key)
 
         if cached_embeddings is None:
-            voice_path = Path(voice_key)
+            voice_path = Path(voice)
             if not voice_path.exists():
                 raise ValueError(f"Voice '{voice}' not found")
             cached_embeddings = self.encode_voice(voice_path)
@@ -433,6 +437,10 @@ class PocketTTSOnnx:
         with self._voice_cache_lock:
             self._voice_state_cache[voice_key] = self._clone_state(state)
         return state
+
+    def has_cached_voice_state(self, cache_key: str) -> bool:
+        with self._voice_cache_lock:
+            return cache_key in self._voice_state_cache
 
     def _prepare_text_prompt(self, text: str) -> tuple[str, int]:
         prepared = " ".join(text.strip().split())
@@ -473,8 +481,10 @@ class PocketTTSOnnx:
         text_ids: np.ndarray,
         max_frames: Optional[int],
         frames_after_eos: int,
+        temperature: Optional[float] = None,
     ) -> Generator[np.ndarray, None, None]:
         state = self._clone_state(initial_state)
+        effective_temperature = self.temperature if temperature is None else max(0.0, float(temperature))
         text_embeddings = self.text_conditioner.run(
             None,
             {self._text_conditioner_input_name: text_ids},
@@ -511,8 +521,8 @@ class PocketTTSOnnx:
             if eos_step is not None and step >= eos_step + frames_after_eos:
                 break
 
-            if self.temperature > 0:
-                std = np.sqrt(self.temperature)
+            if effective_temperature > 0:
+                std = np.sqrt(effective_temperature)
                 sample = np.random.normal(0.0, std, (1, self.latent_dim)).astype(np.float32)
             else:
                 sample = np.zeros((1, self.latent_dim), dtype=np.float32)
@@ -603,8 +613,10 @@ class PocketTTSOnnx:
         voice: Union[str, Path, np.ndarray],
         max_frames: Optional[int] = None,
         frames_after_eos: Optional[int] = None,
+        temperature: Optional[float] = None,
+        voice_cache_key: Optional[str] = None,
     ) -> np.ndarray:
-        base_state = self.prepare_voice_state(voice)
+        base_state = self.prepare_voice_state(voice, cache_key=voice_cache_key)
         _, guess = self._prepare_text_prompt(text)
         effective_frames = (
             frames_after_eos
@@ -624,7 +636,13 @@ class PocketTTSOnnx:
         )
         decoder.start()
 
-        for latent in self._run_flow_lm(base_state, text_ids, max_frames, effective_frames):
+        for latent in self._run_flow_lm(
+            base_state,
+            text_ids,
+            max_frames,
+            effective_frames,
+            temperature=temperature,
+        ):
             latent_queue.put(latent)
         latent_queue.put(None)
         decoder.join()
@@ -642,8 +660,10 @@ class PocketTTSOnnx:
         first_chunk_frames: int = 2,
         target_buffer_sec: float = 0.2,
         max_chunk_frames: int = 15,
+        temperature: Optional[float] = None,
+        voice_cache_key: Optional[str] = None,
     ) -> Generator[np.ndarray, None, None]:
-        base_state = self.prepare_voice_state(voice)
+        base_state = self.prepare_voice_state(voice, cache_key=voice_cache_key)
         _, guess = self._prepare_text_prompt(text)
         effective_frames = (
             frames_after_eos
@@ -658,7 +678,13 @@ class PocketTTSOnnx:
         playback_start_time = None
         start_time = time.time()
 
-        for latent in self._run_flow_lm(base_state, text_ids, max_frames, effective_frames):
+        for latent in self._run_flow_lm(
+            base_state,
+            text_ids,
+            max_frames,
+            effective_frames,
+            temperature=temperature,
+        ):
             generated_latents.append(latent)
             pending = len(generated_latents) - decoded_frames
             chunk_size = 0

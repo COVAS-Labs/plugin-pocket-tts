@@ -35,10 +35,16 @@ Unpack the plugin into the `plugins` folder in the COVAS:NEXT AppData folder, le
 Select **PocketTTS (Local)** as your TTS provider in COVAS:NEXT.
 
 The plugin exposes:
-- **Fallback voice file**: Sets the default reference clip. Runtime voice names are first tried as absolute paths or as paths relative to the fallback file's directory. If a voice name has no extension, the plugin also tries `.wav` automatically.
-- **Generation steps**: Higher values improve quality on LSD models at the cost of latency. Single-step compact models (`18m`/`7m`/`2m`) ignore extra steps automatically.
-- **Max tokens per inference pass**: Uses the official Pocket TTS chunking logic. The plugin first splits on sentence punctuation, then falls back to commas, semicolons, and colons when a segment is too long, while packing each pass up to the configured token limit. The default is `50`.
-- **Gap between passes (ms)**: Adds a short silence between multi-pass chunks so stitched output flows more naturally. Set it to `0` to disable the gap.
+- **Advanced → TTS Settings (global)**:
+  - **Fallback voice file**: Sets the default reference clip used when a character does not specify a custom clip. Relative voice names are resolved against the fallback file's directory and `assets/voices/`, trying `.wav` automatically if no extension is given.
+  - **CPU Threads**: Number of ONNX Runtime intra-op CPU threads.
+  - **Generation steps**: Higher values improve quality on LSD models at the cost of latency. Single-step compact models (`18m`/`7m`/`2m`) ignore extra steps automatically.
+  - **Max tokens per inference pass**: Uses the official Pocket TTS chunking logic. The plugin first splits on sentence punctuation, then falls back to commas, semicolons, and colons when a segment is too long, while packing each pass up to the configured token limit. The default is `50`.
+  - **Gap between passes (ms)**: Adds a short silence between multi-pass chunks so stitched output flows more naturally. Set it to `0` to disable the gap.
+- **Character Settings → PocketTTS Voice (per character)**:
+  - **Voice**: Choose a bundled voice clip from `assets/voices/` (`nova`, `selfie`, or any audio clips placed there) or enter a custom voice name/path.
+  - **Custom reference audio (optional)**: File picker for a character-specific reference clip (`.wav`, `.flac`, `.ogg`, `.mp3`); overrides **Voice** when set and caches the encoded voice state by content hash.
+  - **Voice temperature**: Controls speech expressiveness per character (default `0.3`).
 
 ## Additional Languages and Models
 

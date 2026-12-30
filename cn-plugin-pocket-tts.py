@@ -30,6 +30,10 @@ from lib.PluginSettingDefinitions import (
     TextSetting,
     NumericalSetting,
 )
+try:
+    from lib.PluginSettingDefinitions import FileSetting
+except ImportError:
+    FileSetting = dict  # type: ignore[assignment]
 from lib.PluginBase import PluginBase, PluginManifest
 from lib.Logger import log
 
@@ -69,7 +73,43 @@ LANGUAGE_LABELS = {
     "spanish_24l": "Spanish (24-layer)",
 }
 DEFAULT_ONNX_THREADS = min(4, max(1, (os.cpu_count() or 1) // 2))
+DEFAULT_VOICE_TEMPERATURE = 0.3
+SUPPORTED_VOICE_EXTENSIONS = (".wav", ".flac", ".ogg", ".mp3")
+MAX_VOICE_FILE_BYTES = 25 * 1024 * 1024
+BUNDLED_VOICE_LABELS = {
+    "nova": "Nova (bundled)",
+    "selfie": "Selfie (bundled)",
+}
 SETTINGS_SCHEMA_VERSION = 1
+
+
+def _discover_bundled_voices(voice_dir: str) -> list[tuple[str, str]]:
+    try:
+        entries = sorted(os.listdir(voice_dir))
+    except OSError:
+        return []
+
+    discovered: dict[str, str] = {}
+    for entry in entries:
+        if entry.startswith("."):
+            continue
+        full_path = os.path.join(voice_dir, entry)
+        if not os.path.isfile(full_path):
+            continue
+        stem, ext = os.path.splitext(entry)
+        if ext.lower() not in SUPPORTED_VOICE_EXTENSIONS or not stem:
+            continue
+        discovered.setdefault(stem, BUNDLED_VOICE_LABELS.get(stem.lower(), stem))
+
+    ordered: list[tuple[str, str]] = []
+    for preferred in ("nova", "selfie"):
+        for stem in list(discovered):
+            if stem.lower() == preferred:
+                ordered.append((stem, discovered.pop(stem)))
+                break
+    for stem in sorted(discovered, key=str.casefold):
+        ordered.append((stem, discovered[stem]))
+    return ordered
 
 
 def _migrate_settings(settings: dict[str, Any], from_version: int) -> None:
@@ -314,18 +354,19 @@ class PocketTTSModel(TTSModel):
             )
 
         requested_voice_base_dir = self._reference_audio_base_dir(configured_path, fallback_path)
-        resolved_voice = self._resolve_reference_audio_candidate(
-            requested_voice,
-            relative_base_dir=requested_voice_base_dir,
-        )
-        if resolved_voice is not None:
-            normalized_requested = self._normalize_user_path(
+        for base_dir in (requested_voice_base_dir, default_voice_dir):
+            resolved_voice = self._resolve_reference_audio_candidate(
                 requested_voice,
-                relative_base_dir=requested_voice_base_dir,
+                relative_base_dir=base_dir,
             )
-            if requested_voice and resolved_voice != normalized_requested:
-                log("info", f"Using reference audio '{resolved_voice}'")
-            return resolved_voice
+            if resolved_voice is not None:
+                normalized_requested = self._normalize_user_path(
+                    requested_voice,
+                    relative_base_dir=base_dir,
+                )
+                if requested_voice and resolved_voice != normalized_requested:
+                    log("info", f"Using reference audio '{resolved_voice}'")
+                return resolved_voice
 
         return fallback_path
 
@@ -440,16 +481,61 @@ class PocketTTSModel(TTSModel):
 
         return chunks
 
-    @override
-    def synthesize(self, text: str, voice: str) -> Iterable[bytes]:
+    def _is_plugin_file(self, value: Any) -> bool:
+        return (
+            value is not None
+            and hasattr(value, "as_temp_path")
+            and hasattr(value, "sha256")
+            and callable(value.as_temp_path)
+        )
+
+    def _prepare_synthesis_voice(
+        self,
+        tts: PocketTTSOnnx,
+        voice: str,
+        voice_file: Any = None,
+    ) -> tuple[str, Optional[str]]:
+        if self._is_plugin_file(voice_file):
+            cache_key = f"plugin-file:{voice_file.sha256}"
+            if not tts.has_cached_voice_state(cache_key):
+                with voice_file.as_temp_path() as temp_path:
+                    tts.prepare_voice_state(temp_path, cache_key=cache_key)
+            return "", cache_key
+
+        if isinstance(voice_file, (str, os.PathLike)):
+            voice_file_str = str(voice_file).strip()
+            if voice_file_str:
+                resolved_file = self._resolve_reference_audio_candidate(
+                    voice_file_str,
+                    relative_base_dir=self.plugin_dir,
+                )
+                if resolved_file is not None:
+                    return resolved_file, None
+                log("warning", f"Configured voice_file '{voice_file_str}' not found; falling back to voice '{voice}'")
+
+        return self._resolve_reference_audio_path(self.reference_audio_path, voice), None
+
+    def _synthesize(
+        self,
+        text: str,
+        voice: str = "",
+        voice_file: Any = None,
+        temperature: Optional[float] = None,
+    ) -> Iterable[bytes]:
         if not text.strip():
             return
 
         tts = self._load_model()
-        reference_audio_path = self._resolve_reference_audio_path(self.reference_audio_path, voice)
         text_passes = self._group_text_for_inference(text)
+        if not text_passes:
+            return
 
         with self._synthesis_lock:
+            reference_audio_path, voice_cache_key = self._prepare_synthesis_voice(
+                tts,
+                voice,
+                voice_file=voice_file,
+            )
             yielded_audio = False
             log(
                 "info",
@@ -459,7 +545,12 @@ class PocketTTSModel(TTSModel):
             )
             for pass_index, text_pass in enumerate(text_passes):
                 pass_yielded_audio = False
-                for audio_chunk in tts.stream(text_pass, voice=reference_audio_path):
+                for audio_chunk in tts.stream(
+                    text_pass,
+                    voice=reference_audio_path,
+                    temperature=temperature,
+                    voice_cache_key=voice_cache_key,
+                ):
                     chunk = np.asarray(audio_chunk, dtype=np.float32).reshape(-1)
                     if chunk.size == 0:
                         continue
@@ -473,6 +564,28 @@ class PocketTTSModel(TTSModel):
 
             if not yielded_audio:
                 raise RuntimeError("PocketTTS returned no audio")
+
+    @override
+    def synthesize(self, text: str, voice: str) -> Iterable[bytes]:
+        yield from self._synthesize(text, voice=voice)
+
+    def synthesize_with_settings(self, text: str, settings: dict[str, Any]) -> Iterable[bytes]:
+        """COVAS character-scoped voice API; never mutate model defaults."""
+        voice = str(settings.get("voice") or "").strip()
+        voice_file = settings.get("voice_file")
+        raw_temperature = settings.get("temperature")
+        temperature: Optional[float] = None
+        if raw_temperature not in (None, ""):
+            try:
+                temperature = max(0.0, float(raw_temperature))
+            except (TypeError, ValueError):
+                temperature = None
+        yield from self._synthesize(
+            text,
+            voice=voice,
+            voice_file=voice_file,
+            temperature=temperature,
+        )
 
 
 class PocketTTSPlugin(PluginBase):
@@ -489,6 +602,17 @@ class PocketTTSPlugin(PluginBase):
         self.default_reference_audio_path = os.path.join(self.default_reference_audio_dir, "nova.wav")
         model_bundles = _discover_model_bundles(self.model_dir)
         model_formats = _shared_model_formats(self.model_dir, model_bundles)
+        bundled_voices = _discover_bundled_voices(self.default_reference_audio_dir)
+        default_voice = bundled_voices[0][0] if bundled_voices else "nova"
+        voice_options = [
+            SelectOption(
+                key=voice_key,
+                label=voice_label,
+                value=voice_key,
+                disabled=False,
+            )
+            for voice_key, voice_label in bundled_voices
+        ]
         provider_fields = []
         if len(model_bundles) > 1:
             default_bundle = _default_model_bundle(model_bundles)
@@ -646,6 +770,58 @@ class PocketTTSPlugin(PluginBase):
                         ],
                     )
                 ],
+                voice_settings_config=[
+                    SettingsGrid(
+                        key="voice",
+                        label="PocketTTS Voice",
+                        fields=[
+                            ParagraphSetting(
+                                key="voice_help",
+                                label=None,
+                                type="paragraph",
+                                readonly=False,
+                                placeholder=None,
+                                content=(
+                                    "Choose a bundled voice or upload a custom reference clip (.wav, .flac, .ogg, .mp3) "
+                                    "for this character. Only clone voices with explicit and lawful consent."
+                                ),
+                            ),
+                            SelectSetting(
+                                key="voice",
+                                label="Voice",
+                                type="select",
+                                readonly=False,
+                                placeholder=default_voice,
+                                default_value=default_voice,
+                                select_options=voice_options,
+                                multi_select=False,
+                                custom_value_label="Custom voice name or path",
+                            ),
+                            FileSetting(
+                                key="voice_file",
+                                label="Custom reference audio (optional)",
+                                type="file",
+                                readonly=False,
+                                placeholder="Select a reference clip; overrides Voice",
+                                default_value=None,
+                                allowed_extensions=list(SUPPORTED_VOICE_EXTENSIONS),
+                                allowed_mime_types=["audio/*"],
+                                max_size_bytes=MAX_VOICE_FILE_BYTES,
+                            ),
+                            NumericalSetting(
+                                key="temperature",
+                                label="Voice temperature",
+                                type="number",
+                                readonly=False,
+                                placeholder=str(DEFAULT_VOICE_TEMPERATURE),
+                                default_value=DEFAULT_VOICE_TEMPERATURE,
+                                min_value=0.0,
+                                max_value=1.0,
+                                step=0.05,
+                            ),
+                        ],
+                    )
+                ],
             )
         ]
 
@@ -692,7 +868,7 @@ class PocketTTSPlugin(PluginBase):
 if __name__ == "__main__":
     plugin_manifest = PluginManifest(
         name="Pocket TTS Plugin",
-        version="0.0.17",
+        version="0.0.18",
         author="COVAS:NEXT",
         description="Pocket TTS Plugin for COVAS:NEXT",
     )
