@@ -43,8 +43,8 @@ The plugin exposes:
   - **Gap between passes (ms)**: Adds a short silence between multi-pass chunks so stitched output flows more naturally. Set it to `0` to disable the gap.
 - **Character Settings → PocketTTS Voice (per character)**:
   - **Voice**: Choose a bundled voice clip from `assets/voices/` (`nova`, `selfie`, or any audio clips placed there) or enter a custom voice name/path.
-  - **Custom reference audio (optional)**: File picker for a character-specific reference clip (`.wav`, `.flac`, `.ogg`, `.mp3`); overrides **Voice** when set and caches the encoded voice state by content hash.
-  - **Voice temperature**: Controls speech expressiveness per character (default `0.3`).
+  - **Custom reference audio (optional)**: File picker for a character-specific reference clip (`.wav`, `.flac`, `.ogg`, `.mp3`); overrides **Voice** when set, truncates clips longer than 15 seconds automatically, and caches the encoded voice state by content hash.
+  - **Voice temperature (optional)**: Controls speech expressiveness per character. Leave blank to use each model bundle's default (`0.3` for retrained/`2026-10` models, `0.7` for legacy `2026-04` bundles).
 
 ## Additional Languages and Models
 

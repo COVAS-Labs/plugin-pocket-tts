@@ -49,6 +49,7 @@ class PocketTTSOnnx:
     VALID_PRECISIONS = ("mixed", "int8", "fp32")
     TOKENS_PER_SECOND_ESTIMATE = 3.0
     GEN_SECONDS_PADDING = 2.0
+    MAX_VOICE_SECONDS = 15.0
 
     def __init__(
         self,
@@ -377,6 +378,10 @@ class PocketTTSOnnx:
                 raise ImportError("samplerate is required when voice inputs need resampling")
             ratio = float(self.sample_rate) / float(sample_rate)
             audio = samplerate.resample(audio, ratio, "sinc_best").astype(np.float32)
+
+        max_samples = int(round(self.sample_rate * self.MAX_VOICE_SECONDS))
+        if max_samples > 0 and audio.size > max_samples:
+            audio = audio[:max_samples]
 
         return audio.reshape(1, 1, -1)
 

@@ -73,7 +73,6 @@ LANGUAGE_LABELS = {
     "spanish_24l": "Spanish (24-layer)",
 }
 DEFAULT_ONNX_THREADS = min(4, max(1, (os.cpu_count() or 1) // 2))
-DEFAULT_VOICE_TEMPERATURE = 0.3
 SUPPORTED_VOICE_EXTENSIONS = (".wav", ".flac", ".ogg", ".mp3")
 MAX_VOICE_FILE_BYTES = 25 * 1024 * 1024
 BUNDLED_VOICE_LABELS = {
@@ -810,11 +809,11 @@ class PocketTTSPlugin(PluginBase):
                             ),
                             NumericalSetting(
                                 key="temperature",
-                                label="Voice temperature",
+                                label="Voice temperature (optional)",
                                 type="number",
                                 readonly=False,
-                                placeholder=str(DEFAULT_VOICE_TEMPERATURE),
-                                default_value=DEFAULT_VOICE_TEMPERATURE,
+                                placeholder="Model default",
+                                default_value=None,
                                 min_value=0.0,
                                 max_value=1.0,
                                 step=0.05,
@@ -868,7 +867,7 @@ class PocketTTSPlugin(PluginBase):
 if __name__ == "__main__":
     plugin_manifest = PluginManifest(
         name="Pocket TTS Plugin",
-        version="0.0.18",
+        version="0.0.19",
         author="COVAS:NEXT",
         description="Pocket TTS Plugin for COVAS:NEXT",
     )
