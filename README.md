@@ -36,15 +36,13 @@ Select **PocketTTS (Local)** as your TTS provider in COVAS:NEXT.
 
 The plugin exposes:
 - **Advanced → TTS Settings (global)**:
-  - **Fallback voice file**: Sets the default reference clip used when a character does not specify a custom clip. Relative voice names are resolved against the fallback file's directory and `assets/voices/`, trying `.wav` automatically if no extension is given.
   - **CPU Threads**: Number of ONNX Runtime intra-op CPU threads.
   - **Generation steps**: Higher values improve quality on LSD models at the cost of latency. Single-step compact models (`18m`/`7m`/`2m`) ignore extra steps automatically.
   - **Max tokens per inference pass**: Uses the official Pocket TTS chunking logic. The plugin first splits on sentence punctuation, then falls back to commas, semicolons, and colons when a segment is too long, while packing each pass up to the configured token limit. The default is `50`.
   - **Gap between passes (ms)**: Adds a short silence between multi-pass chunks so stitched output flows more naturally. Set it to `0` to disable the gap.
 - **Character Settings → PocketTTS Voice (per character)**:
-  - **Voice**: Choose a bundled voice clip from `assets/voices/` (`nova`, `selfie`, or any audio clips placed there) or enter a custom voice name/path.
-  - **Custom reference audio (optional)**: File picker for a character-specific reference clip (`.wav`, `.flac`, `.ogg`, `.mp3`); overrides **Voice** when set, truncates clips longer than 15 seconds automatically, and caches the encoded voice state by content hash.
-  - **Voice temperature (optional)**: Controls speech expressiveness per character. Leave blank to use each model bundle's default (`0.3` for retrained/`2026-10` models, `0.7` for legacy `2026-04` bundles).
+  - **Voice**: Choose a bundled voice clip from `assets/voices/` (`nova`, `selfie`, or any audio clips placed there), or select **Custom reference audio**.
+  - **Reference audio file** *(shown when **Custom reference audio** is selected)*: File picker for a character-specific reference clip (`.wav`, `.flac`, `.ogg`, `.mp3`); clips longer than 15 seconds are truncated automatically and cached by content hash.
 
 ## Additional Languages and Models
 

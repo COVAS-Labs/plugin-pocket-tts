@@ -95,7 +95,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--threads", type=int, default=max(1, (os.cpu_count() or 1) // 2))
     parser.add_argument("--model-bundle", default="english_2026-10_wer_rl")
     parser.add_argument("--model-format", choices=("mixed", "int8", "fp32"), default="mixed")
-    parser.add_argument("--voice", type=Path, default=PLUGIN_DIR / "assets" / "voices" / "nova.wav")
+    parser.add_argument("--voice", default="nova", help="Bundled voice name (default: nova)")
     parser.add_argument("--json", type=Path, help="Also write machine-readable results to this file")
     args = parser.parse_args()
     if args.repeats < 1:
@@ -143,7 +143,7 @@ def main() -> int:
     model = module.PocketTTSModel(
         plugin_dir=str(PLUGIN_DIR),
         model_dir=str(PLUGIN_DIR / "model"),
-        reference_audio_path=str(args.voice),
+        default_voice=str(args.voice),
         num_steps=args.steps,
         language_bundle=args.model_bundle,
         model_format=args.model_format,
@@ -154,7 +154,7 @@ def main() -> int:
     tts = model._load_model()
     model_load_seconds = time.perf_counter() - load_started
 
-    voice_path = model._resolve_reference_audio_path(str(args.voice), "")
+    voice_path = model._resolve_bundled_voice_path(str(args.voice))
     voice_started = time.perf_counter()
     tts.prepare_voice_state(voice_path)
     voice_prepare_seconds = time.perf_counter() - voice_started
