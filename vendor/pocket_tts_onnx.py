@@ -73,6 +73,7 @@ class PocketTTSOnnx:
     DEFAULT_LANGUAGE = "english_2026-10_wer_rl"
     FALLBACK_TEMPERATURE = 0.7
     VALID_PRECISIONS = ("mixed", "int8", "fp32")
+    VOICE_VECTOR_EXTENSIONS = (".npy",)
     TOKENS_PER_SECOND_ESTIMATE = 3.0
     GEN_SECONDS_PADDING = 2.0
     MAX_VOICE_SECONDS = 15.0
@@ -146,6 +147,9 @@ class PocketTTSOnnx:
         if bos_file:
             self.bos_before_voice = np.load(self.bundle_dir / bos_file).astype(np.float32)
 
+        self._mimi_encoder: Optional[ort.InferenceSession] = None
+        self._mimi_encoder_input_name: Optional[str] = None
+        self._mimi_encoder_lock = threading.Lock()
         self._load_models()
         self.flow_state_manifest = (
             self.metadata.get("flow_lm_state_manifest")
@@ -238,13 +242,31 @@ class PocketTTSOnnx:
             f"Missing ONNX file for {stem} (precision={self.precision}) in {self.bundle_dir}"
         )
 
+    def has_mimi_encoder(self) -> bool:
+        return (self.bundle_dir / "mimi_encoder.onnx").exists() or (
+            self.bundle_dir / "mimi_encoder_int8.onnx"
+        ).exists()
+
+    @property
+    def mimi_encoder(self) -> ort.InferenceSession:
+        """Lazily load mimi_encoder only when encoding raw audio references."""
+        if self._mimi_encoder is not None:
+            return self._mimi_encoder
+        with self._mimi_encoder_lock:
+            if self._mimi_encoder is not None:
+                return self._mimi_encoder
+            opts = self._make_session_options()
+            encoder = ort.InferenceSession(
+                str(self.bundle_dir / self._shared_model_file("mimi_encoder")),
+                sess_options=opts,
+                providers=self.providers,
+            )
+            self._mimi_encoder_input_name = encoder.get_inputs()[0].name
+            self._mimi_encoder = encoder
+            return encoder
+
     def _load_models(self) -> None:
         opts = self._make_session_options()
-        self.mimi_encoder = ort.InferenceSession(
-            str(self.bundle_dir / self._shared_model_file("mimi_encoder")),
-            sess_options=opts,
-            providers=self.providers,
-        )
         self.text_conditioner = ort.InferenceSession(
             str(self.bundle_dir / self._shared_model_file("text_conditioner")),
             sess_options=opts,
@@ -266,7 +288,6 @@ class PocketTTSOnnx:
             providers=self.providers,
         )
 
-        self._mimi_encoder_input_name = self.mimi_encoder.get_inputs()[0].name
         self._text_conditioner_input_name = self.text_conditioner.get_inputs()[0].name
         self._mimi_decoder_input_name = self.mimi_decoder.get_inputs()[0].name
 
@@ -411,9 +432,32 @@ class PocketTTSOnnx:
 
         return audio.reshape(1, 1, -1)
 
+    def load_voice_vector(self, vector_path: Union[str, Path]) -> np.ndarray:
+        path = Path(vector_path)
+        embeddings = np.load(str(path), allow_pickle=False)
+        embeddings = np.asarray(embeddings, dtype=np.float32)
+        if embeddings.ndim == 2:
+            embeddings = embeddings[None, :, :]
+        elif embeddings.ndim != 3 or embeddings.shape[0] != 1:
+            raise ValueError(
+                f"Voice vector '{path}' has unsupported shape {embeddings.shape}; "
+                f"expected (frames, {self.conditioning_dim}) or (1, frames, {self.conditioning_dim})"
+            )
+        if embeddings.shape[1] == 0:
+            raise ValueError(f"Voice vector '{path}' is empty (0 frames)")
+        if embeddings.shape[2] != self.conditioning_dim:
+            raise ValueError(
+                f"Voice vector '{path}' has conditioning_dim {embeddings.shape[2]}, "
+                f"expected {self.conditioning_dim} for bundle '{self.language}'"
+            )
+        if not np.all(np.isfinite(embeddings)):
+            raise ValueError(f"Voice vector '{path}' contains non-finite values")
+        return embeddings
+
     def encode_voice(self, audio_path: Union[str, Path]) -> np.ndarray:
         audio = self._load_audio(audio_path)
-        embeddings = self.mimi_encoder.run(None, {self._mimi_encoder_input_name: audio})[0]
+        encoder = self.mimi_encoder
+        embeddings = encoder.run(None, {self._mimi_encoder_input_name: audio})[0]
         while embeddings.ndim > 3:
             embeddings = embeddings.squeeze(0)
         if embeddings.ndim < 3:
@@ -426,6 +470,11 @@ class PocketTTSOnnx:
             prepared = prepared.squeeze(0)
         if prepared.ndim < 3:
             prepared = prepared.reshape(1, -1, prepared.shape[-1])
+        if prepared.shape[-1] != self.conditioning_dim:
+            raise ValueError(
+                f"Voice embeddings have conditioning_dim {prepared.shape[-1]}, "
+                f"expected {self.conditioning_dim} for bundle '{self.language}'"
+            )
         if self.insert_bos_before_voice and self.bos_before_voice is not None:
             prepared = np.concatenate([self.bos_before_voice, prepared], axis=1)
         return prepared
@@ -460,7 +509,10 @@ class PocketTTSOnnx:
             voice_path = Path(voice)
             if not voice_path.exists():
                 raise ValueError(f"Voice '{voice}' not found")
-            cached_embeddings = self.encode_voice(voice_path)
+            if voice_path.suffix.lower() in self.VOICE_VECTOR_EXTENSIONS:
+                cached_embeddings = self.load_voice_vector(voice_path)
+            else:
+                cached_embeddings = self.encode_voice(voice_path)
             with self._voice_cache_lock:
                 self._voice_cache[voice_key] = cached_embeddings
 
@@ -698,6 +750,7 @@ class PocketTTSOnnx:
         first_chunk_frames: int = 2,
         target_buffer_sec: float = 0.2,
         max_chunk_frames: int = 15,
+        decode_chunk_frames: Optional[int] = None,
         temperature: Optional[float] = None,
         voice_cache_key: Optional[str] = None,
     ) -> Generator[np.ndarray, None, None]:
@@ -715,6 +768,11 @@ class PocketTTSOnnx:
         decoded_frames = 0
         playback_start_time = None
         start_time = time.time()
+        fixed_chunk_frames = (
+            max(1, int(decode_chunk_frames))
+            if decode_chunk_frames is not None
+            else None
+        )
 
         for latent in self._run_flow_lm(
             base_state,
@@ -727,7 +785,10 @@ class PocketTTSOnnx:
             pending = len(generated_latents) - decoded_frames
             chunk_size = 0
 
-            if playback_start_time is None:
+            if fixed_chunk_frames is not None:
+                if pending >= fixed_chunk_frames:
+                    chunk_size = fixed_chunk_frames
+            elif playback_start_time is None:
                 if pending >= first_chunk_frames:
                     chunk_size = first_chunk_frames
             else:
