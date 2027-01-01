@@ -53,6 +53,13 @@ Use of Pocket TTS models must comply with all applicable laws and regulations an
 
 ## Bundled Python dependencies
 
+### num2words
+
+- Project: `savoirfairelinux/num2words`
+- Role: Localized cardinal and ordinal number-to-words conversion for text normalization
+- License: LGPL-2.1-only
+- Source: https://github.com/savoirfairelinux/num2words
+
 ### ONNX Runtime
 
 - Project: `microsoft/onnxruntime`

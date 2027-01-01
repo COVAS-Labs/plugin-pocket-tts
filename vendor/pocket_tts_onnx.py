@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import wave
@@ -19,6 +20,11 @@ from typing import Generator, Optional, Union
 import numpy as np
 import onnxruntime as ort
 import sentencepiece as spm
+
+try:
+    from .text_normalize import normalize_text_for_tts
+except ImportError:
+    from text_normalize import normalize_text_for_tts
 
 try:
     import soundfile as sf
@@ -41,6 +47,26 @@ _ORT_TYPE_TO_DTYPE = {
     "tensor(int64)": "int64",
     "tensor(bool)": "bool",
 }
+
+
+_TERMINAL_PUNCTUATION = ".!?\u2026"
+_WEAK_PUNCTUATION = ",;:-\u2013\u2014"
+_CLOSERS = "\"'\u201d\u2019)]\u00bb"
+_OPENERS = "\"'\u201c\u2018([\u00ab"
+
+
+def _ensure_terminal_punctuation(text: str) -> str:
+    """Match upstream Pocket TTS terminal punctuation normalization."""
+    core = text.rstrip(_CLOSERS + " ")
+    closers = text[len(core) :].strip()
+    if not core or core[-1] in _TERMINAL_PUNCTUATION:
+        return text
+    if core[-1] in _WEAK_PUNCTUATION:
+        core = core.rstrip(_WEAK_PUNCTUATION + " ")
+        ends_sentence = core.rstrip(_CLOSERS).endswith(tuple(_TERMINAL_PUNCTUATION))
+        period = "" if ends_sentence else "."
+        return core + period + closers
+    return text + "."
 
 
 class PocketTTSOnnx:
@@ -452,10 +478,15 @@ class PocketTTSOnnx:
         if not prepared:
             raise ValueError("Text cannot be empty")
         if self.replace_characters:
-            for src, dst in self.replace_characters.items():
-                prepared = prepared.replace(src, dst)
+            table = str.maketrans(self.replace_characters)
+            parts = re.split(r"(?<=\.)(?=[,;:])", prepared)
+            parts = [re.sub(r"([.!?\u2026])\s*[,;:]", r"\1", part.translate(table)) for part in parts]
+            prepared = " ".join("".join(parts).split())
+        if not prepared:
+            raise ValueError("Text cannot be empty")
         if self.remove_semicolons:
             prepared = prepared.replace(";", ",")
+        prepared = normalize_text_for_tts(prepared, language=self.language)
         prepared = " ".join(prepared.strip().split())
         if not prepared:
             raise ValueError("Text cannot be empty")
@@ -463,10 +494,12 @@ class PocketTTSOnnx:
         word_count = len(prepared.split())
         frames_after_eos_guess = 3 if word_count <= 4 else 1
 
-        if self.capitalize_first_letter and not prepared[0].isupper():
-            prepared = prepared[0].upper() + prepared[1:]
-        if self.append_terminal_punctuation and prepared[-1].isalnum():
-            prepared = prepared + "."
+        if self.capitalize_first_letter:
+            start = len(prepared) - len(prepared.lstrip(_OPENERS))
+            if start < len(prepared) and not prepared[start].isupper():
+                prepared = prepared[:start] + prepared[start].upper() + prepared[start + 1 :]
+        if self.append_terminal_punctuation:
+            prepared = _ensure_terminal_punctuation(prepared)
         if self.pad_with_spaces_for_short_inputs and word_count < 5:
             prepared = " " * 8 + prepared
         return prepared, frames_after_eos_guess

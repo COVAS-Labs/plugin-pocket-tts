@@ -2,6 +2,7 @@
 
 from typing import override, Iterable, Any, Optional
 import os
+import re
 import sys
 import threading
 
@@ -80,6 +81,16 @@ BUNDLED_VOICE_LABELS = {
     "selfie": "Selfie (bundled)",
 }
 SETTINGS_SCHEMA_VERSION = 1
+
+_ENDS_WITH_DECIMAL_NUMBER = re.compile(r"\d[.,]\d+\W*$")
+_CLOSERS = "\"'\u201d\u2019)]\u00bb"
+_CLOSERS_OR_PARTIAL = _CLOSERS + "\ufffd"
+_MAX_CLOSER_TOKENS = 8
+_TITLES = {
+    "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Rev.", "vs.", "e.g.", "i.e.",
+    "M.", "MM.", "Sr.", "Sra.", "Srta.", "Dra.", "Sig.", "Dott.", "Dhr.", "Mevr.",
+    "sr.", "sra.", "srta.", "dr.", "dra.", "prof.", "sig.", "dott.", "dhr.", "mevr.",
+}
 
 
 def _discover_bundled_voice_paths(voice_dir: str) -> dict[str, str]:
@@ -313,15 +324,78 @@ class PocketTTSModel(TTSModel):
         silence = np.zeros((silence_samples,), dtype=np.float32)
         yield from self._pcm16_chunks(silence, self.TARGET_SAMPLE_RATE)
 
-    def _find_boundary_indices(self, list_of_tokens: list[int], boundary_tokens: list[int]) -> list[int]:
+    @staticmethod
+    def _is_inner_punctuation(
+        list_of_tokens: list[int],
+        segment_start_idx: int,
+        tokenizer: spm.SentencePieceProcessor,
+    ) -> bool:
+        """Keep decimals, thousands separators, URLs, and title abbreviations intact."""
+        after = tokenizer.Decode(list_of_tokens[segment_start_idx - 1 : segment_start_idx + 1])
+        if len(after) >= 2 and after[1].isalnum():
+            return True
+        window_start = max(0, segment_start_idx - 6)
+        words = tokenizer.Decode(list_of_tokens[window_start:segment_start_idx]).split()
+        return bool(words) and words[-1] in _TITLES and (len(words) > 1 or window_start == 0)
+
+    @staticmethod
+    def _skip_closers(
+        list_of_tokens: list[int],
+        segment_start_idx: int,
+        tokenizer: spm.SentencePieceProcessor,
+    ) -> Optional[int]:
+        """Keep closing quotes/brackets attached to the sentence they terminate."""
+        punctuation = tokenizer.Decode(list_of_tokens[segment_start_idx - 1 : segment_start_idx])
+        start = segment_start_idx
+        stop = min(len(list_of_tokens), segment_start_idx + _MAX_CLOSER_TOKENS)
+        for end in range(segment_start_idx + 1, stop + 1):
+            window = tokenizer.Decode(list_of_tokens[segment_start_idx - 1 : end])
+            after = window[len(punctuation) :]
+            if after.lstrip(_CLOSERS).startswith((",", ";", ":")):
+                return None
+            if not after or any(ch not in _CLOSERS_OR_PARTIAL for ch in after):
+                break
+            if "\ufffd" not in after:
+                start = end
+        return start
+
+    @staticmethod
+    def _marker_tokens(
+        tokenizer: spm.SentencePieceProcessor,
+        marks: tuple[str, ...],
+    ) -> list[int]:
+        pieces = [mark + closer for mark in marks for closer in ("", *_CLOSERS)]
+        return [t for p in pieces for t in tokenizer.Encode(p) if tokenizer.Decode([t]) == p]
+
+    def _find_boundary_indices(
+        self,
+        list_of_tokens: list[int],
+        boundary_tokens: list[int],
+        tokenizer: Optional[spm.SentencePieceProcessor] = None,
+        skip_inner_punctuation: bool = False,
+    ) -> list[int]:
+        boundary_set = set(boundary_tokens)
         indices = [0]
         previous_was_boundary = False
         for index, token in enumerate(list_of_tokens):
-            if token in boundary_tokens:
+            if token in boundary_set:
                 previous_was_boundary = True
             else:
                 if previous_was_boundary:
-                    indices.append(index)
+                    if (
+                        skip_inner_punctuation
+                        and tokenizer is not None
+                        and self._is_inner_punctuation(list_of_tokens, index, tokenizer)
+                    ):
+                        previous_was_boundary = False
+                        continue
+                    start = (
+                        index
+                        if tokenizer is None
+                        else self._skip_closers(list_of_tokens, index, tokenizer)
+                    )
+                    if start is not None and start < len(list_of_tokens):
+                        indices.append(start)
                 previous_was_boundary = False
         indices.append(len(list_of_tokens))
         return indices
@@ -353,15 +427,20 @@ class PocketTTSModel(TTSModel):
         tokenizer = tts.tokenizer
         list_of_tokens = tokenizer.Encode(prepared_text)
 
-        end_of_sentence_tokens = tokenizer.Encode(".!...?")[1:]
-        sentence_boundaries = self._find_boundary_indices(list_of_tokens, end_of_sentence_tokens)
+        end_of_sentence_tokens = self._marker_tokens(tokenizer, (".", "!", "...", "?"))
+        sentence_boundaries = self._find_boundary_indices(
+            list_of_tokens,
+            end_of_sentence_tokens,
+            tokenizer=tokenizer,
+            skip_inner_punctuation=True,
+        )
         token_count_and_sentences = self._segments_from_boundaries(
             tokenizer,
             list_of_tokens,
             sentence_boundaries,
         )
 
-        fallback_tokens = tokenizer.Encode(",;:")[1:]
+        fallback_tokens = self._marker_tokens(tokenizer, (",", ";", ":"))
         refined_segments: list[tuple[int, str]] = []
         for token_count, sentence in token_count_and_sentences:
             if token_count <= self.max_tokens:
@@ -369,12 +448,36 @@ class PocketTTSModel(TTSModel):
                 continue
 
             sub_tokens = tokenizer.Encode(sentence.strip())
-            sub_boundaries = self._find_boundary_indices(sub_tokens, fallback_tokens)
+            sub_boundaries = self._find_boundary_indices(
+                sub_tokens,
+                fallback_tokens,
+                tokenizer=tokenizer,
+                skip_inner_punctuation=True,
+            )
             sub_segments = self._segments_from_boundaries(tokenizer, sub_tokens, sub_boundaries)
             if len(sub_segments) > 1:
                 refined_segments.extend(sub_segments)
             else:
                 refined_segments.append((token_count, sentence))
+
+        glued_segments: list[tuple[int, str]] = []
+        for token_count, sentence in refined_segments:
+            if (
+                glued_segments
+                and _ENDS_WITH_DECIMAL_NUMBER.search(glued_segments[-1][1])
+                and (
+                    glued_segments[-1][0] + token_count <= self.max_tokens
+                    or not _ENDS_WITH_DECIMAL_NUMBER.search(sentence)
+                )
+            ):
+                prev_tokens, prev_text = glued_segments[-1]
+                glued_segments[-1] = (
+                    prev_tokens + token_count,
+                    prev_text.rstrip() + " " + sentence.strip(),
+                )
+            else:
+                glued_segments.append((token_count, sentence))
+        refined_segments = glued_segments
 
         chunks: list[str] = []
         current_chunk = ""
